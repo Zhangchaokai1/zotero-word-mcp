@@ -15,11 +15,12 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 import pythoncom
 import pywintypes
@@ -44,6 +45,8 @@ FIELD_PLACEHOLDER = "{Citation}"
 BIBL_PLACEHOLDER = "{Bibliography}"
 WORD_INTEGRATION_DLL = discover_word_integration_dll()
 RPC_E_CALL_REJECTED = -2147418111
+NUMBERED_CITATION_RE = re.compile(r"\[((?:\d+\s*(?:[-,，]\s*\d+\s*)*)+)\]")
+STATIC_REFERENCE_RE = re.compile(r"^\[(\d+)\]\s+")
 
 MACRO_MAP = {
     "refresh": "Project.Zotero.ZoteroRefresh",
@@ -101,6 +104,27 @@ class NativeWordBridge(WordBridge):
             doc.CustomDocumentProperties(name).Delete()
         except Exception:
             return
+
+    def _is_rpc_call_rejected(self, exc: Exception) -> bool:
+        return bool(getattr(exc, "args", None)) and exc.args[0] == RPC_E_CALL_REJECTED
+
+    def _retry_word_call(
+        self,
+        func,
+        *,
+        timeout_sec: float = 15.0,
+        poll_interval_sec: float = 0.25,
+    ):
+        deadline = time.time() + timeout_sec
+        while True:
+            try:
+                return func()
+            except pywintypes.com_error as exc:
+                if self._is_rpc_call_rejected(exc) and time.time() < deadline:
+                    pythoncom.PumpWaitingMessages()
+                    time.sleep(poll_interval_sec)
+                    continue
+                raise
 
     def load_native_document_data(self, doc: Any) -> Dict[str, Any]:
         chunks: List[str] = []
@@ -182,12 +206,15 @@ class NativeWordBridge(WordBridge):
         data["style"]["styleID"] = style_id
         data["style"]["locale"] = locale
         data["style"]["bibliographyStyleHasBeenSet"] = False
+        data["sessionID"] = uuid.uuid4().hex
         raw = json.dumps(data, ensure_ascii=False)
-        for idx, chunk in enumerate(
-            [raw[i : i + MAX_CUSTOM_PROP_LENGTH] for i in range(0, len(raw), MAX_CUSTOM_PROP_LENGTH)] or [""],
-            start=1,
-        ):
+        chunks = [raw[i : i + MAX_CUSTOM_PROP_LENGTH] for i in range(0, len(raw), MAX_CUSTOM_PROP_LENGTH)] or [""]
+        for idx, chunk in enumerate(chunks, start=1):
             self._set_custom_prop(doc, self._prop_name(idx), chunk)
+        extra = len(chunks) + 1
+        while self._get_custom_prop(doc, self._prop_name(extra)) is not None:
+            self._delete_custom_prop(doc, self._prop_name(extra))
+            extra += 1
         return data
 
     def _native_field_code(self, code: str) -> str:
@@ -203,9 +230,10 @@ class NativeWordBridge(WordBridge):
 
     def list_native_fields(self, doc: Any) -> List[Dict[str, Any]]:
         fields: List[Dict[str, Any]] = []
-        for idx in range(1, doc.Fields.Count + 1):
-            field = doc.Fields.Item(idx)
-            raw_code = str(field.Code.Text or "")
+        field_count = int(self._retry_word_call(lambda: doc.Fields.Count))
+        for idx in range(1, field_count + 1):
+            field = self._retry_word_call(lambda idx=idx: doc.Fields.Item(idx))
+            raw_code = str(self._retry_word_call(lambda field=field: field.Code.Text or ""))
             code = self._strip_native_field_code(raw_code)
             if code is None:
                 continue
@@ -213,13 +241,326 @@ class NativeWordBridge(WordBridge):
             fields.append(
                 {
                     "index": idx,
-                    "type": int(field.Type),
+                    "type": int(self._retry_word_call(lambda field=field: field.Type)),
                     "kind": kind,
                     "code": code,
-                    "text": str(field.Result.Text or ""),
+                    "text": str(self._retry_word_call(lambda field=field: field.Result.Text or "")),
                 }
             )
         return fields
+
+    def _field_result_signature(self, doc: Any) -> List[tuple]:
+        return [
+            (payload.get("kind") or "", (payload.get("text") or "").strip())
+            for payload in self.list_native_fields(doc)
+        ]
+
+    def _paragraph_count(self, doc: Any) -> int:
+        return int(self._retry_word_call(lambda: doc.Paragraphs.Count))
+
+    def _paragraph(self, doc: Any, index: int) -> Any:
+        return self._retry_word_call(lambda: doc.Paragraphs.Item(index))
+
+    def _paragraph_text(self, paragraph: Any) -> str:
+        raw = str(self._retry_word_call(lambda: paragraph.Range.Text or ""))
+        return raw.replace("\r", "").replace("\x07", "").strip()
+
+    def _paragraph_native_field_kinds(self, paragraph: Any) -> List[str]:
+        kinds: List[str] = []
+        field_count = int(self._retry_word_call(lambda: paragraph.Range.Fields.Count))
+        for idx in range(1, field_count + 1):
+            field = self._retry_word_call(lambda idx=idx: paragraph.Range.Fields.Item(idx))
+            raw_code = str(self._retry_word_call(lambda field=field: field.Code.Text or ""))
+            code = self._strip_native_field_code(raw_code)
+            if code is None:
+                continue
+            kinds.append("bibliography" if code.startswith("BIBL") else "citation")
+        return kinds
+
+    def _find_heading_paragraph_index(self, doc: Any, heading_text: str) -> Optional[int]:
+        target = heading_text.strip().casefold()
+        for idx in range(self._paragraph_count(doc), 0, -1):
+            if self._paragraph_text(self._paragraph(doc, idx)).casefold() == target:
+                return idx
+        return None
+
+    def _expand_numbered_citation(self, value: str) -> List[int]:
+        numbers: List[int] = []
+        for part in re.split(r"[,，]", value):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                start_raw, end_raw = part.split("-", 1)
+                start = int(start_raw.strip())
+                end = int(end_raw.strip())
+                step = 1 if end >= start else -1
+                numbers.extend(range(start, end + step, step))
+            else:
+                numbers.append(int(part))
+        return numbers
+
+    def analyze_numbered_citations(
+        self,
+        doc: Any,
+        bibliography_heading: str = "References",
+    ) -> Dict[str, Any]:
+        heading_index = self._find_heading_paragraph_index(doc, bibliography_heading)
+        paragraph_count = self._paragraph_count(doc)
+        citation_markers: List[Dict[str, Any]] = []
+        static_references: List[Dict[str, Any]] = []
+        max_reference_number = 0
+
+        body_end_index = heading_index or paragraph_count + 1
+        for paragraph_index in range(1, body_end_index):
+            text = self._paragraph_text(self._paragraph(doc, paragraph_index))
+            for match_index, match in enumerate(NUMBERED_CITATION_RE.finditer(text), start=1):
+                raw = match.group(0)
+                numbers = self._expand_numbered_citation(match.group(1))
+                citation_markers.append(
+                    {
+                        "paragraphIndex": paragraph_index,
+                        "matchIndex": match_index,
+                        "raw": raw,
+                        "numbers": numbers,
+                    }
+                )
+
+        if heading_index is not None:
+            for paragraph_index in range(heading_index + 1, paragraph_count + 1):
+                text = self._paragraph_text(self._paragraph(doc, paragraph_index))
+                match = STATIC_REFERENCE_RE.match(text)
+                if not match:
+                    continue
+                number = int(match.group(1))
+                max_reference_number = max(max_reference_number, number)
+                static_references.append(
+                    {
+                        "paragraphIndex": paragraph_index,
+                        "number": number,
+                        "text": text,
+                    }
+                )
+
+        bad_numbers: List[Dict[str, Any]] = []
+        if max_reference_number:
+            for marker in citation_markers:
+                for number in marker["numbers"]:
+                    if number < 1 or number > max_reference_number:
+                        bad_numbers.append(
+                            {
+                                "raw": marker["raw"],
+                                "number": number,
+                                "paragraphIndex": marker["paragraphIndex"],
+                            }
+                        )
+
+        return {
+            "bibliographyHeading": bibliography_heading,
+            "bibliographyHeadingParagraphIndex": heading_index,
+            "paragraphCount": paragraph_count,
+            "citationMarkerCount": len(citation_markers),
+            "citationMarkers": citation_markers,
+            "staticReferenceCount": len(static_references),
+            "staticReferences": static_references,
+            "maxReferenceNumber": max_reference_number,
+            "badCitationNumbers": bad_numbers,
+        }
+
+    def _find_text_range(self, doc: Any, text: str, start: int, end: int) -> Optional[Any]:
+        rng = doc.Range(start, end)
+        finder = rng.Find
+        finder.ClearFormatting()
+        finder.Text = text
+        finder.Forward = True
+        ok = finder.Execute()
+        if not ok:
+            return None
+        return rng
+
+    def _citation_keys_for_numbers(
+        self,
+        citation_map: Mapping[str, Any],
+        numbers: Sequence[int],
+    ) -> List[str]:
+        keys: List[str] = []
+        for number in numbers:
+            value = citation_map.get(str(number), citation_map.get(number))  # type: ignore[arg-type]
+            if value is None:
+                raise BridgeError(f"缺少编号 {number} 对应的 Zotero item key")
+            if isinstance(value, str):
+                keys.append(value)
+            elif isinstance(value, Sequence):
+                keys.extend(str(item) for item in value)
+            else:
+                raise BridgeError(f"编号 {number} 的 Zotero item key 映射无效")
+        return keys
+
+    def delete_static_references_after_heading(
+        self,
+        doc: Any,
+        bibliography_heading: str = "References",
+    ) -> Dict[str, Any]:
+        analysis = self.analyze_numbered_citations(doc, bibliography_heading=bibliography_heading)
+        deleted: List[Dict[str, Any]] = []
+        for ref in reversed(analysis["staticReferences"]):
+            paragraph = self._paragraph(doc, int(ref["paragraphIndex"]))
+            paragraph.Range.Delete()
+            deleted.append(ref)
+        return {
+            "bibliographyHeadingParagraphIndex": analysis["bibliographyHeadingParagraphIndex"],
+            "deletedReferenceCount": len(deleted),
+            "deletedReferences": list(reversed(deleted)),
+        }
+
+    def insert_native_bibliography_after_heading(
+        self,
+        doc: Any,
+        bibliography_heading: str = "References",
+    ) -> Dict[str, Any]:
+        self.ensure_native_document_data(doc)
+        heading_index = self._find_heading_paragraph_index(doc, bibliography_heading)
+        if heading_index is None:
+            raise BridgeError(f"未找到参考文献标题段落: {bibliography_heading}")
+        heading_paragraph = self._paragraph(doc, heading_index)
+        heading_paragraph.Range.InsertParagraphAfter()
+        insert_paragraph = self._paragraph(doc, heading_index + 1)
+        rng = insert_paragraph.Range
+        rng.End = max(rng.Start, rng.End - 1)
+        payload = self._insert_native_field_at_range(doc, rng, empty_bibliography_code(), BIBL_PLACEHOLDER)
+        self.save_document(doc)
+        return {
+            **payload,
+            "bibliographyHeadingParagraphIndex": heading_index,
+            "bibliographyParagraphIndex": heading_index + 1,
+        }
+
+    def convert_numbered_citations(
+        self,
+        doc: Any,
+        citation_map: Mapping[str, Any],
+        bibliography_heading: str = "References",
+        library_id: int = 1,
+        delete_static_references: bool = True,
+        insert_bibliography: bool = True,
+    ) -> Dict[str, Any]:
+        self.ensure_native_document_data(doc)
+        analysis = self.analyze_numbered_citations(doc, bibliography_heading=bibliography_heading)
+        if analysis["bibliographyHeadingParagraphIndex"] is None:
+            raise BridgeError(f"未找到参考文献标题段落: {bibliography_heading}")
+        if analysis["badCitationNumbers"]:
+            raise BridgeError(f"正文引用编号超出参考文献范围: {analysis['badCitationNumbers']}")
+
+        planned_markers = analysis["citationMarkers"]
+        deleted_references = None
+        if delete_static_references:
+            deleted_references = self.delete_static_references_after_heading(
+                doc,
+                bibliography_heading=bibliography_heading,
+            )
+
+        heading_index = self._find_heading_paragraph_index(doc, bibliography_heading)
+        if heading_index is None:
+            raise BridgeError(f"未找到参考文献标题段落: {bibliography_heading}")
+        body_start = 0
+
+        inserted_citations: List[Dict[str, Any]] = []
+        for index, marker in enumerate(planned_markers, start=1):
+            raw = str(marker["raw"])
+            keys = self._citation_keys_for_numbers(citation_map, marker["numbers"])
+            heading_index = self._find_heading_paragraph_index(doc, bibliography_heading)
+            if heading_index is None:
+                raise BridgeError(f"未找到参考文献标题段落: {bibliography_heading}")
+            heading_paragraph = self._paragraph(doc, heading_index)
+            body_end = int(self._retry_word_call(lambda: heading_paragraph.Range.Start))
+            found = self._find_text_range(doc, raw, body_start, body_end)
+            if found is None:
+                raise BridgeError(f"未找到待替换引用标记: {raw}")
+            start, end = int(found.Start), int(found.End)
+            doc.Range(start, end).Text = ""
+            rng = doc.Range(start, start)
+            code = citation_code_from_keys(keys, library_id=library_id)
+            payload = self._insert_native_field_at_range(doc, rng, code, FIELD_PLACEHOLDER)
+            inserted_citations.append(
+                {
+                    "index": index,
+                    "raw": raw,
+                    "numbers": marker["numbers"],
+                    "keys": keys,
+                    "field": payload,
+                }
+            )
+
+        bibliography_payload = None
+        if insert_bibliography:
+            bibliography_payload = self.insert_native_bibliography_after_heading(
+                doc,
+                bibliography_heading=bibliography_heading,
+            )
+        self.save_document(doc)
+        return {
+            "analysis": analysis,
+            "deletedReferences": deleted_references,
+            "insertedCitationCount": len(inserted_citations),
+            "insertedCitations": inserted_citations,
+            "bibliography": bibliography_payload,
+        }
+
+    def validate_zotero_document(
+        self,
+        doc: Any,
+        bibliography_heading: str = "References",
+    ) -> Dict[str, Any]:
+        fields = self.list_native_fields(doc)
+        citation_fields = [field for field in fields if field.get("kind") == "citation"]
+        bibliography_fields = [field for field in fields if field.get("kind") == "bibliography"]
+        placeholders = [
+            field
+            for field in fields
+            if (field.get("text") or "").strip() in {FIELD_PLACEHOLDER, BIBL_PLACEHOLDER}
+        ]
+
+        heading_index = self._find_heading_paragraph_index(doc, bibliography_heading)
+        bibliography_paragraphs: List[Dict[str, Any]] = []
+        paragraph_count = self._paragraph_count(doc)
+        for paragraph_index in range(1, paragraph_count + 1):
+            paragraph = self._paragraph(doc, paragraph_index)
+            kinds = self._paragraph_native_field_kinds(paragraph)
+            if "bibliography" not in kinds:
+                continue
+            text = self._paragraph_text(paragraph)
+            bibliography_paragraphs.append(
+                {
+                    "paragraphIndex": paragraph_index,
+                    "textStart": text[:200],
+                    "textLength": len(text),
+                    "sharesHeadingParagraph": (
+                        heading_index == paragraph_index
+                        and text.casefold().startswith(bibliography_heading.casefold())
+                    ),
+                    "afterHeading": bool(heading_index and paragraph_index > heading_index),
+                }
+            )
+
+        bibliography_starts_after_heading = (
+            bool(bibliography_paragraphs)
+            and heading_index is not None
+            and bibliography_paragraphs[0]["paragraphIndex"] == heading_index + 1
+            and not bibliography_paragraphs[0]["sharesHeadingParagraph"]
+        )
+
+        return {
+            "fieldCount": len(fields),
+            "citationFieldCount": len(citation_fields),
+            "bibliographyFieldCount": len(bibliography_fields),
+            "placeholderCount": len(placeholders),
+            "allResolved": len(placeholders) == 0,
+            "bibliographyHeading": bibliography_heading,
+            "bibliographyHeadingParagraphIndex": heading_index,
+            "bibliographyParagraphs": bibliography_paragraphs,
+            "bibliographyAfterHeading": bibliography_starts_after_heading,
+            "fields": fields,
+        }
 
     def _insert_native_field_at_range(self, doc: Any, rng: Any, code: str, placeholder: str) -> Dict[str, Any]:
         field = doc.Fields.Add(rng, WORD_FIELD_QUOTE, FIELD_PLACEHOLDER, True)
@@ -323,14 +664,38 @@ class NativeWordBridge(WordBridge):
         doc: Any,
         timeout_sec: float = 90.0,
         poll_interval_sec: float = 1.0,
+        baseline_signature: Optional[List[tuple]] = None,
+        min_resolved_wait_sec: float = 0.0,
+        stable_window_sec: float = 1.5,
     ) -> Dict[str, Any]:
         deadline = time.time() + timeout_sec
+        start_time = time.time()
         last_status: Dict[str, Any] = {"fields": [], "total": 0, "citationPlaceholders": 0, "bibliographyPlaceholders": 0, "allResolved": False}
+        last_signature: Optional[List[tuple]] = None
+        stable_since: Optional[float] = None
+        observed_change = False
 
         while time.time() < deadline:
             try:
                 last_status = self._native_field_status(doc)
-                if last_status["allResolved"]:
+                current_signature = self._field_result_signature(doc)
+                now = time.time()
+                if last_signature != current_signature:
+                    last_signature = current_signature
+                    stable_since = now
+                if baseline_signature is not None and current_signature != baseline_signature:
+                    observed_change = True
+                if last_status["allResolved"] and stable_since is not None:
+                    elapsed = now - start_time
+                    stable_for = now - stable_since
+                    ready = elapsed >= min_resolved_wait_sec
+                    if observed_change:
+                        ready = ready and stable_for >= stable_window_sec
+                    else:
+                        ready = ready and stable_for >= min(stable_window_sec, 1.0)
+                    if not ready:
+                        time.sleep(poll_interval_sec)
+                        continue
                     save_error = None
                     save_attempted = False
                     try:
@@ -456,12 +821,18 @@ class WinWordIntegrationProbe:
 def run_refresh_cycle(bridge: NativeWordBridge, doc: Any, wait_seconds: float) -> Dict[str, Any]:
     bridge.ensure_native_document_data(doc)
     before_status = bridge._native_field_status(doc)
+    before_signature = bridge._field_result_signature(doc)
     result = bridge.trigger_zotero_macro(doc, "refresh")
     wait_ok = None
     after_status = None
     if wait_seconds and wait_seconds > 0:
         wait_ok = bridge.wait_until_word_accessible(doc, timeout_sec=wait_seconds)
-        after_status = bridge.wait_for_refresh_completion(doc, timeout_sec=max(wait_seconds, 60))
+        after_status = bridge.wait_for_refresh_completion(
+            doc,
+            timeout_sec=max(wait_seconds, 60),
+            baseline_signature=before_signature,
+            min_resolved_wait_sec=8.0 if before_status["allResolved"] else 0.0,
+        )
     return {
         "before": before_status,
         "refresh": result,

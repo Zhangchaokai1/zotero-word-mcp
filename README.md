@@ -19,6 +19,7 @@
 - 列出文档中的 Zotero 原生字段
 - 设置文档的 CSL 样式
 - 使用 Zotero 官方 `libzoteroWinWordIntegration.dll` 探测文档是否可被识别
+- 分析并批量转换 `[1]`、`[1, 2]`、`[1-3]` 这类静态数字引用
 
 ## 为什么单独做这个 MCP
 
@@ -113,9 +114,84 @@ pip install "mcp[cli]" pywin32 requests
 
 设置文档 Zotero CSL 样式，不立即刷新。
 
+### `analyze_numbered_citations`
+
+分析 Word 文档中的数字方括号引用和静态参考文献列表，不修改文档。
+
+适合在转换前确认：
+
+- 正文引用标记数量
+- `References` 标题段落位置
+- 文末静态参考文献数量
+- 是否有超出参考文献范围的引用编号
+
+主要参数：
+
+- `doc`
+- `bibliography_heading`，默认 `References`
+
+### `convert_numbered_citations`
+
+将静态数字引用批量替换成 Zotero 原生字段。
+
+支持：
+
+- `[1]`
+- `[1, 2]`
+- `[1，2]`
+- `[1-3]`
+
+主要参数：
+
+- `doc`
+- `citation_map`
+- `output_doc`
+- `bibliography_heading`
+- `library_id`
+- `style_id`
+- `locale`
+- `delete_static_references`
+- `insert_bibliography`
+- `refresh_after`
+- `wait_seconds`
+
+`citation_map` 示例：
+
+```json
+{
+  "1": "ABCD1234",
+  "2": "EFGH5678",
+  "3": "IJKL9012"
+}
+```
+
+推荐智能体使用 `output_doc`，让工具先复制原文档再转换，避免覆盖原文件。
+
+### `validate_zotero_document`
+
+综合验证 Zotero 原生字段状态。
+
+返回：
+
+- citation 字段数量
+- bibliography 字段数量
+- `{Citation}` / `{Bibliography}` 占位符数量
+- bibliography 字段是否从参考文献标题后一段开始
+- 当前文档字段列表
+
 ### `probe_document`
 
 调用 Zotero 官方 `libzoteroWinWordIntegration.dll` 验证当前文档是否能被官方集成识别。
+
+## 推荐批量转换流程
+
+智能体把静态编号文献转换成 Zotero 原生引用时，推荐使用：
+
+1. 用 `analyze_numbered_citations` 检查编号引用和参考文献列表。
+2. 用 Zotero MCP 或其他文献工具生成 `citation_map`。
+3. 调用 `convert_numbered_citations`，传入 `output_doc`、`citation_map` 和 `style_id`。
+4. 用 `validate_zotero_document` 检查字段数量、占位符和 bibliography 起始位置。
+5. 用 `probe_document` 确认 Zotero 官方 Word 集成能识别字段。
 
 ## 启动服务
 
